@@ -1,0 +1,9 @@
+/target/
+/build-output/
+/sensor-helper/bin/
+/sensor-helper/obj/
+/sensor-helper-dist/
+*.tmp.png
+.env
+*.pfx
+*.key
