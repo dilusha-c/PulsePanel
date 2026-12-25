@@ -2,20 +2,14 @@ use std::{ffi::c_void, sync::{Once, OnceLock, atomic::{AtomicU32, Ordering}}};
 type Handle=*mut c_void;
 static INIT:Once=Once::new();
 static COMMAND:AtomicU32=AtomicU32::new(0);
+static OPEN_CHORD_TICKS:AtomicU32=AtomicU32::new(0);
 static CONTEXT:OnceLock<eframe::egui::Context>=OnceLock::new();
 static CHILDREN:std::sync::Mutex<Vec<u32>>=std::sync::Mutex::new(Vec::new());
 static MAIN_POSITION:std::sync::Mutex<Option<(i32,i32)>>=std::sync::Mutex::new(None);
-#[repr(C)] struct Rect {left:i32,top:i32,right:i32,bottom:i32}
-pub fn park_main_window() {unsafe {
+pub fn hide_main_window() {unsafe {
     let title=wide("PulsePanel");
     let window=FindWindowW(std::ptr::null(),title.as_ptr());
-    if window.is_null(){return;}
-    let mut rect=Rect{left:0,top:0,right:0,bottom:0};
-    if GetWindowRect(window,&mut rect)!=0 {
-        if let Ok(mut saved)=MAIN_POSITION.lock(){if saved.is_none(){*saved=Some((rect.left,rect.top));}}
-        // Keep the shared OpenGL context painting while Settings is out of view.
-        SetWindowPos(window,std::ptr::null_mut(),-32000,-32000,0,0,0x0015);
-    }
+    if !window.is_null(){ShowWindow(window,0);}
 }}
 pub fn children(ids:Vec<u32>) {if let Ok(mut children)=CHILDREN.lock(){*children=ids;}}
 fn dispatch(command:u32) {
@@ -34,15 +28,15 @@ fn dispatch(command:u32) {
     }
     COMMAND.store(command,Ordering::Release);
     if let Some(ctx)=CONTEXT.get() {
-        ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT,eframe::egui::ViewportCommand::Visible(true));
-        unsafe {
+        if command==1 {ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT,eframe::egui::ViewportCommand::Visible(true));}
+        if command==1 {unsafe {
             let title=wide("PulsePanel");
             let window=FindWindowW(std::ptr::null(),title.as_ptr());
             if !window.is_null() {
                 if let Ok(mut saved)=MAIN_POSITION.lock(){if let Some((x,y))=saved.take(){SetWindowPos(window,std::ptr::null_mut(),x,y,0,0,0x0015);}}
                 ShowWindow(window,9);SetForegroundWindow(window);
             }
-        }
+        }}
         ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
     }
 }
@@ -57,6 +51,11 @@ fn dispatch(command:u32) {
     fn LoadIconW(instance:Handle,name:*const u16)->Handle;
     fn CreateIcon(instance:Handle,width:i32,height:i32,planes:u8,bits:u8,and:*const u8,xor:*const u8)->Handle;
     fn RegisterHotKey(window:Handle,id:i32,modifiers:u32,key:u32)->i32;
+    fn GetAsyncKeyState(key:i32)->i16;
+    fn SetTimer(window:Handle,id:usize,interval:u32,callback:Option<unsafe extern "system" fn(Handle,u32,usize,u32)>)->usize;
+    fn KillTimer(window:Handle,id:usize)->i32;
+    fn SetWindowsHookExW(kind:i32,callback:Option<unsafe extern "system" fn(i32,usize,isize)->isize>,module:Handle,thread:u32)->Handle;
+    fn CallNextHookEx(hook:Handle,code:i32,w:usize,l:isize)->isize;
     fn CreatePopupMenu()->Handle;
     fn AppendMenuW(menu:Handle,flags:u32,id:usize,text:*const u16)->i32;
     fn TrackPopupMenu(menu:Handle,flags:u32,x:i32,y:i32,reserved:i32,window:Handle,rect:*const c_void)->u32;
@@ -65,21 +64,44 @@ fn dispatch(command:u32) {
     fn GetCursorPos(point:*mut Point)->i32;
     fn PostMessageW(window:Handle,message:u32,w:usize,l:isize)->i32;
     fn ShowWindow(window:Handle,command:i32)->i32;
-    fn GetWindowRect(window:Handle,rect:*mut Rect)->i32;
     fn SetWindowPos(window:Handle,after:Handle,x:i32,y:i32,width:i32,height:i32,flags:u32)->i32;
 }
 #[link(name="kernel32")] unsafe extern "system" {fn GetModuleHandleW(name:*const u16)->Handle;}
 #[link(name="shell32")] unsafe extern "system" {fn Shell_NotifyIconW(message:u32,data:*const IconData)->i32;}
 fn wide(text:&str)->Vec<u16> {text.encode_utf16().chain(Some(0)).collect()}
+unsafe extern "system" fn open_chord_hook(code:i32,w:usize,l:isize)->isize {unsafe {
+    // Consume W only during the short Ctrl+Q chord, avoiding Ctrl+W actions
+    // such as closing a browser tab in the foreground application.
+    if code>=0 && (w==0x0100 || w==0x0104) && l!=0 && *(l as *const u32)==0x57 && GetAsyncKeyState(0x11)<0 && OPEN_CHORD_TICKS.swap(0,Ordering::Relaxed)>0 {
+        dispatch(1);return 1;
+    }
+    CallNextHookEx(std::ptr::null_mut(),code,w,l)
+}}
 unsafe extern "system" fn window_proc(window:Handle,message:u32,w:usize,l:isize)->isize {
     unsafe {
-        if message==0x0312 {dispatch(2);return 0;}
+        if message==0x0312 {
+            if w==8 {
+                if GetAsyncKeyState(0x57)<0 {dispatch(1);}
+                else {OPEN_CHORD_TICKS.store(12,Ordering::Relaxed);if SetTimer(window,81,25,None)==0 {OPEN_CHORD_TICKS.store(0,Ordering::Relaxed);dispatch(8);}}
+            }else{dispatch(if w==1 {2}else{w as u32});}
+            return 0;
+        }
+        if message==0x0113 && w==81 {
+            let ticks=OPEN_CHORD_TICKS.load(Ordering::Relaxed);
+            if GetAsyncKeyState(0x57)<0 && GetAsyncKeyState(0x11)<0 {
+                KillTimer(window,81);OPEN_CHORD_TICKS.store(0,Ordering::Relaxed);dispatch(1);
+            }else if ticks<=1 {
+                KillTimer(window,81);OPEN_CHORD_TICKS.store(0,Ordering::Relaxed);
+                if ticks>0 {dispatch(8);}
+            }else{OPEN_CHORD_TICKS.store(ticks-1,Ordering::Relaxed);}
+            return 0;
+        }
         if message==0x0111 {dispatch((w & 0xffff) as u32);return 0;}
         if message==0x8001 {
             if l as u32==0x0203 {dispatch(1);}
             if l as u32==0x0205 || l as u32==0x007b {
                 let menu=CreatePopupMenu();
-                for (id,label) in [(1,"Show PulsePanel"),(2,"Toggle overlay (Ctrl+Alt+O)"),(3,"Exit")] {
+                for (id,label) in [(1,"Show PulsePanel (Ctrl+Q+W)"),(2,"Toggle overlay (Ctrl+Alt+O)"),(8,"Next mode (Ctrl+Q)"),(4,"Efficiency"),(5,"Balanced"),(6,"Performance"),(3,"Exit")] {
                     let text=wide(label);AppendMenuW(menu,0,id,text.as_ptr());
                 }
                 let mut point=Point{x:0,y:0};GetCursorPos(&mut point);SetForegroundWindow(window);
@@ -106,14 +128,23 @@ pub fn initialize(ctx:&eframe::egui::Context) {
         RegisterClassW(&class);
         let window=CreateWindowExW(0,name.as_ptr(),name.as_ptr(),0,0,0,0,0,std::ptr::null_mut(),std::ptr::null_mut(),instance,std::ptr::null_mut());
         if window.is_null() {return;}
+        let _=SetWindowsHookExW(13,Some(open_chord_hook),instance,0);
         let mut data:IconData=std::mem::zeroed();
         data.size=std::mem::size_of::<IconData>() as u32;data.window=window;data.id=1;data.flags=7;data.message=0x8001;data.icon=icon;
         let tip=wide("PulsePanel - Ctrl+Alt+O toggles overlay");data.tip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(0,&data);
         RegisterHotKey(window,1,0x4003,0x4F);
+        if RegisterHotKey(window,8,0x4002,0x51)==0 {notify("Ctrl+Q is unavailable because another application has registered it.");}
     });
 }
 pub fn command()->u32 {COMMAND.swap(0,Ordering::AcqRel)}
+pub fn notify(message:&str) {unsafe {
+    let name=wide("RustyMonitorTray");let mut data:IconData=std::mem::zeroed();
+    data.size=std::mem::size_of::<IconData>() as u32;data.window=FindWindowW(name.as_ptr(),name.as_ptr());data.id=1;data.flags=0x10;data.info_flags=1;
+    for (dest,src) in data.info.iter_mut().take(255).zip(message.encode_utf16()){*dest=src;}
+    for (dest,src) in data.title.iter_mut().zip("PulsePanel".encode_utf16()){*dest=src;}
+    Shell_NotifyIconW(1,&data);
+}}
 pub fn shutdown() {unsafe {
     let name=wide("RustyMonitorTray");
     let mut data:IconData=std::mem::zeroed();

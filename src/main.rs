@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 mod icon;
+mod dashboard;
+mod battery;
+mod performance;
 #[cfg(windows)] mod tray;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -23,7 +26,7 @@ impl OverlaySize {
     fn scale(self)->f32 { match self { Self::ExtraSmall=>0.82, Self::Small=>1.0, Self::Large=>1.2, Self::ExtraLarge=>1.45 } }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { Overview, Overlay, Metrics, Sources }
+enum Page { Overview, Overlay, Metrics, Sources, Performance, Battery }
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -34,16 +37,18 @@ struct Settings {
     overlay: bool, widget: bool, show_taskbar: bool, fps: bool, fps_process: String, opacity: f32, refresh_ms: u64,
     layout: Layout, widget_layout: Layout, widget_theme: WidgetTheme, overlay_size: OverlaySize, accent: u8,
     overlay_position: Option<[f32;2]>,
+    performance:performance::Config,
 }
 impl Default for Settings {
     fn default() -> Self { Self { cpu_usage:true, cpu_frequency:true, cpu_temperature:true,
         memory:true, gpu_usage:true, gpu_memory:true, gpu_temperature:true,
         gpu_frequency:true, gpu_fan:true, fans:true, overlay:true, widget:false,
-        opacity:0.88, refresh_ms:2000, cpu_power:true, gpu_power:true, fps:true, fps_process:String::new(),
-        layout:Layout::Compact, widget_layout:Layout::Compact, widget_theme:WidgetTheme::Dark, show_taskbar:false, overlay_position:None, overlay_size:OverlaySize::Small, accent:0 } }
+        opacity:0.82, refresh_ms:2000, cpu_power:true, gpu_power:true, fps:true, fps_process:String::new(),
+        layout:Layout::Compact, widget_layout:Layout::Compact, widget_theme:WidgetTheme::Dark, show_taskbar:false, overlay_position:None, performance:performance::Config::default(), overlay_size:OverlaySize::Small, accent:0 } }
 }
 struct FpsSample { intervals:VecDeque<f64>, last:Instant }
 struct App {
+    performance:performance::Runtime, gpu_paused:bool, profile_notice:String,
     system: System, components: Components, settings: Settings, last: Instant,
     gpu: Vec<String>, fans: Vec<String>, cpu_watts: Option<String>, cpu_temp: Option<String>,
     embedded: Arc<Mutex<Vec<serde_json::Value>>>, embedded_child: Option<Child>, fps_data: Arc<Mutex<HashMap<String,FpsSample>>>, fps_child: Option<Child>, fps_failed: bool, page: Page,
@@ -54,6 +59,7 @@ impl App {
             if let Ok(value)=serde_json::from_slice::<serde_json::Value>(&bytes) {
                 if let Ok(mut settings)=serde_json::from_value::<Settings>(value.clone()) {
                     if value.get("fps_process").is_none() { settings.fps=true; }
+                    if settings.opacity.abs()<f32::EPSILON { settings.opacity=0.82; }
                     return settings;
                 }
             }
@@ -98,12 +104,13 @@ impl App {
         }
         if kind=="Fan" { self.fans.push(format!("{name}: {value:.0} RPM")); }
     }
-    fn start_embedded(refresh_ms:u64)->(Arc<Mutex<Vec<serde_json::Value>>>,Option<Child>) {
+    fn start_embedded(refresh_ms:u64,no_gpu:bool)->(Arc<Mutex<Vec<serde_json::Value>>>,Option<Child>) {
         let values=Arc::new(Mutex::new(Vec::new()));
         let path=std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join("SensorHelper.exe")))
             .filter(|p|p.exists()).unwrap_or_else(||std::path::PathBuf::from("sensor-helper-dist/SensorHelper.exe"));
         let mut command=Command::new(path);
         command.arg(refresh_ms.max(1000).to_string());
+        if no_gpu {command.arg("--no-gpu");}
         command.stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
         if let Ok(mut child)=command.spawn() {
@@ -236,14 +243,21 @@ impl App {
         let fans=rows.iter().filter(|row|row.to_ascii_lowercase().contains("fan"))
             .filter_map(|row|row.split_once(": ").map(|(name,value)|(name.to_owned(),value.to_owned()))).collect::<Vec<_>>();
         let mut sections=Vec::new();
-        let mut cpu=["CPU usage: ","CPU temperature: ","CPU package power: "]
+        let cpu=["CPU usage: ","CPU clock: ","CPU temperature: ","CPU package power: "]
             .iter().filter_map(|key|value(key)).collect::<Vec<_>>();
-        if let Some((_,fan))=fans.iter().find(|(name,_)|name.to_ascii_lowercase().contains("cpu")) { cpu.push(fan.clone()); }
         if !cpu.is_empty() { sections.push(("CPU".into(),cpu.join("  "))); }
-        let gpu=["GPU usage: ","GPU temperature: ","GPU power: ","GPU memory: "]
+        let mut gpu=["GPU usage: ","GPU clock: ","GPU temperature: ","GPU power: "]
             .iter().filter_map(|key|value(key)).collect::<Vec<_>>();
+        if let (Some(used),Some(total))=(value("GPU memory: "),value("GPU memory total: ")) {
+            let number=|s:&str|s.split_whitespace().next().and_then(|n|n.parse::<f64>().ok());
+            if let (Some(used),Some(total))=(number(&used),number(&total)) {
+                if total>0.0 {gpu.push(format!("{:.0}% VRAM",used*100.0/total));}
+            }
+        }
         if !gpu.is_empty() { sections.push(("GPU".into(),gpu.join("  "))); }
-        if let Some(ram)=value("Memory: ") { sections.push(("RAM".into(),ram)); }
+        let fps=rows.iter().find_map(|row|row.starts_with("FPS").then(||row.split_once(": ").map(|(_,v)|v.to_owned())).flatten()).unwrap_or_else(||"N/A".into());
+        if let Some(ram)=value("Memory: ") { sections.push(("RAM".into(),format!("{ram}  FPS {fps}"))); }
+        else { sections.push(("RAM".into(),format!("N/A  FPS {fps}"))); }
         if !fans.is_empty() { sections.push(("Fans".into(),fans.iter().map(|(name,value)|format!("{name} {value}")).collect::<Vec<_>>().join("  "))); }
         sections
     }
@@ -318,15 +332,26 @@ impl eframe::App for App {
     fn update(&mut self, ctx:&egui::Context, _frame:&mut eframe::Frame) {
         #[cfg(windows)] {
             tray::initialize(ctx);
+            static INITIAL_VISIBILITY:std::sync::Once=std::sync::Once::new();
+            INITIAL_VISIBILITY.call_once(||{if std::env::args().any(|a|a=="--tray"){tray::hide_main_window();}});
             tray::children(self.fps_child.iter().chain(self.embedded_child.iter()).map(|child|child.id()).collect());
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(250));
             if ctx.input(|i|i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                tray::park_main_window();
+                tray::hide_main_window();
             }
             match tray::command() {
                 1=>{ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);},
                 2=>{self.settings.overlay=!self.settings.overlay;self.save_settings();},
+                8=>{
+                    let next=match self.performance.current_mode(&self.settings.performance){performance::Mode::Efficiency=>performance::Mode::Balanced,performance::Mode::Balanced=>performance::Mode::Performance,performance::Mode::Performance=>performance::Mode::Efficiency};
+                    self.performance.set_current_mode(&mut self.settings.performance,next);self.save_settings();
+                    ctx.data_mut(|d|d.insert_temp(egui::Id::new("mode_popup"),(next,Instant::now())));
+                },
+                command @ 4..=6=>{
+                    let mode=match command {4=>performance::Mode::Efficiency,5=>performance::Mode::Balanced,_=>performance::Mode::Performance};
+                    self.performance.set_current_mode(&mut self.settings.performance,mode);self.save_settings();
+                },
                 3=>{
                     tray::shutdown();
                     if let Some(mut child)=self.fps_child.take() {let _=child.kill();let _=child.wait();}
@@ -336,17 +361,38 @@ impl eframe::App for App {
                 _=>{}
             }
         }
+        self.performance.tick(&self.settings.performance);
+        if self.profile_notice!=self.performance.status {
+            self.profile_notice=self.performance.status.clone();
+            if self.settings.performance.notify {tray::notify(&self.profile_notice);}
+            // Re-enumerate sensors after Windows has finished enabling the GPU.
+            if !self.performance.efficiency && self.profile_notice.contains("NVIDIA enabled verified") {
+                if let Some(mut child)=self.embedded_child.take(){let _=child.kill();let _=child.wait();}
+                (self.embedded,self.embedded_child)=Self::start_embedded(self.settings.refresh_ms,false);
+            }
+        }
+        if self.gpu_paused!=self.performance.efficiency {
+            self.gpu_paused=self.performance.efficiency;
+            if let Some(mut child)=self.embedded_child.take(){let _=child.kill();let _=child.wait();}
+            (self.embedded,self.embedded_child)=Self::start_embedded(self.settings.refresh_ms,self.gpu_paused);
+            self.gpu.clear();
+        }
         if let Some(child)=self.fps_child.as_mut() { if child.try_wait().ok().flatten().is_some() {self.fps_child=None; self.fps_failed=true;} }
         if self.settings.fps && self.fps_child.is_none() && !self.fps_failed { self.fps_child=Self::start_fps(self.fps_data.clone()); if self.fps_child.is_none(){self.fps_failed=true;} }
         if !self.settings.fps { if let Some(mut child)=self.fps_child.take() { let _=child.kill(); let _=child.wait(); } self.fps_failed=false; }
         if self.last.elapsed()>=Duration::from_millis(self.settings.refresh_ms) { self.refresh(); self.last=Instant::now(); }
         ctx.request_repaint_after(Duration::from_millis(self.settings.refresh_ms));
         let rows=self.readings();
-        ctx.set_visuals(egui::Visuals::dark());
+        let mut widget_rows=rows.clone();
+        widget_rows.push(self.performance.battery_label());
+        self.performance.gpu_status=self.gpu.iter().find(|row|row.starts_with("GPU usage: "))
+            .map(|load|format!("{load} - monitored; GPU sleep is unconfirmed"))
+            .unwrap_or_else(||"GPU activity unavailable; GPU sleep is unconfirmed".into());
+        dashboard::theme(ctx);
         egui::SidePanel::left("navigation").resizable(false).exact_width(146.0).show(ctx,|ui| {
             ui.add_space(16.0); ui.label(egui::RichText::new("PulsePanel").size(21.0).strong().color(Self::accent(self.settings.accent)));
             ui.label(egui::RichText::new("PERFORMANCE").size(12.0).strong()); ui.add_space(24.0);
-            for (page,label) in [(Page::Overview,"Overview"),(Page::Overlay,"Overlay"),(Page::Metrics,"Metrics"),(Page::Sources,"Sources")] {
+            for (page,label) in [(Page::Overview,"Dashboard"),(Page::Performance,"Power & battery"),(Page::Battery,"Battery & devices"),(Page::Overlay,"Overlay studio"),(Page::Metrics,"Metric selection"),(Page::Sources,"Sensors & FPS")] {
                 if ui.selectable_label(self.page==page,label).clicked() {self.page=page;}
                 ui.add_space(5.0);
             }
@@ -357,12 +403,10 @@ impl eframe::App for App {
                 ui.add_space(10.0);
                 let accent=Self::accent(self.settings.accent);
                 match self.page {
+                    Page::Battery=>battery::show(ui),
+                    Page::Performance=>{if self.performance.ui(ui,&mut self.settings.performance){self.save_settings();}},
                     Page::Overview => {
-                        ui.heading("Performance at a glance"); ui.label("Your selected live readings"); ui.add_space(14.0);
-                        egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(27,31,39)).show(ui,|ui| {
-                            ui.set_min_width(ui.available_width()-16.0);
-                            Self::panel(ui,&rows,self.settings.layout,accent,self.settings.overlay_size.scale(),self.settings.opacity,egui::Color32::LIGHT_GRAY);
-                        });
+                        dashboard::show(ui,&rows,&self.performance.source,&self.performance.status,self.performance.efficiency);
                         ui.add_space(14.0);
                         if ui.button("Customize overlay").clicked(){self.page=Page::Overlay;}
                     }
@@ -446,11 +490,29 @@ impl eframe::App for App {
                 if self.settings.overlay_position!=Some(position) {self.settings.overlay_position=Some(position);self.save_settings();}
             }
         }
+        if let Some((mode,shown))=ctx.data(|d|d.get_temp::<(performance::Mode,Instant)>(egui::Id::new("mode_popup"))) {
+            if shown.elapsed()<Duration::from_secs(3) {
+                let screen=ctx.input(|i|i.viewport().monitor_size).unwrap_or(egui::vec2(1280.0,720.0));
+                let title=match mode{performance::Mode::Efficiency=>"Efficiency",performance::Mode::Balanced=>"Balanced",performance::Mode::Performance=>"Performance"};
+                ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("mode_toast"),egui::ViewportBuilder::default().with_title("PulsePanel mode").with_inner_size([330.0,100.0]).with_position([(screen.x-330.0)/2.0,screen.y-160.0]).with_decorations(false).with_resizable(false).with_taskbar(false).with_always_on_top(),move|ctx,_|{
+                    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(15,22,32)).inner_margin(16.0)).show(ctx,|ui|{
+                        ui.horizontal(|ui|{
+                            let (rect,_)=ui.allocate_exact_size(egui::vec2(54.0,54.0),egui::Sense::hover());
+                            let color=egui::Color32::from_rgb(83,225,184);
+                            icon::mode(ui.painter(),rect,mode);
+                            ui.vertical(|ui|{ui.label(egui::RichText::new(title).size(23.0).strong().color(color));ui.label("Requested · Ctrl+Q to switch");});
+                        });
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                });
+            }else{ctx.data_mut(|d|{d.remove::<(performance::Mode,Instant)>(egui::Id::new("mode_popup"));});}
+        }
         for (enabled,id,title) in [(self.settings.overlay,"overlay","Performance overlay"),(self.settings.widget,"widget","Desktop widget")] {
             if enabled {
                 let layout=if id=="overlay" {self.settings.layout} else {self.settings.widget_layout};
-                let dimensions=Self::overlay_dimensions(&self.settings,layout,&rows);
-                let rows=rows.clone(); let accent=Self::accent(self.settings.accent); let scale=self.settings.overlay_size.scale(); let opacity=self.settings.opacity; let widget_theme=self.settings.widget_theme;
+                let viewport_rows=if id=="widget" {&widget_rows} else {&rows};
+                let dimensions=Self::overlay_dimensions(&self.settings,layout,viewport_rows);
+                let rows=viewport_rows.clone(); let accent=Self::accent(self.settings.accent); let scale=self.settings.overlay_size.scale(); let opacity=self.settings.opacity; let widget_theme=self.settings.widget_theme;
                 let mut builder=egui::ViewportBuilder::default().with_title(title).with_inner_size(dimensions);
                 builder=builder.with_taskbar(self.settings.show_taskbar);
                 if id=="overlay" {if let Some(position)=self.settings.overlay_position {builder=builder.with_position(position);}}
@@ -458,7 +520,7 @@ impl eframe::App for App {
                 if id=="overlay" { builder=builder.with_always_on_top().with_transparent(true).with_decorations(false)
                     .with_inner_size(dimensions); }
                 ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id),builder,move |ctx,_| {
-                    #[cfg(windows)] if id=="overlay" { set_overlay_alpha(alpha); ctx.request_repaint_after(Duration::from_millis(16)); }
+                    #[cfg(windows)] if id=="overlay" { set_overlay_alpha(alpha); ctx.request_repaint_after(Duration::from_millis(250)); }
                     if id=="overlay" {
                         // Windows removes pure black from the foreground using a color key.
                         // Draw it opaque here so the renderer cannot blend it into grey.
@@ -500,6 +562,7 @@ fn set_overlay_alpha(alpha:u8) {
     use std::ffi::c_void;
     #[repr(C)] struct Rect {left:i32,top:i32,right:i32,bottom:i32}
     #[repr(C)] #[derive(Clone,Copy)] struct Point {x:i32,y:i32}
+    #[repr(C)] struct WindowClass {style:u32,proc:Option<unsafe extern "system" fn(*mut c_void,u32,usize,isize)->isize>,class_extra:i32,window_extra:i32,instance:*mut c_void,icon:*mut c_void,cursor:*mut c_void,background:*mut c_void,menu:*const u16,name:*const u16}
     #[link(name="user32")]
     unsafe extern "system" {
         fn FindWindowW(class:*const u16,title:*const u16)->*mut c_void;
@@ -513,7 +576,11 @@ fn set_overlay_alpha(alpha:u8) {
         fn GetAsyncKeyState(key:i32)->i16;
         fn GetCursorPos(point:*mut Point)->i32;
         fn WindowFromPoint(point:Point)->*mut c_void;
+        fn RegisterClassW(class:*const WindowClass)->u16;
+        fn DefWindowProcW(window:*mut c_void,message:u32,w:usize,l:isize)->isize;
     }
+    #[link(name="gdi32")] unsafe extern "system" {fn GetStockObject(index:i32)->*mut c_void;}
+    #[link(name="kernel32")] unsafe extern "system" {fn GetModuleHandleW(name:*const u16)->*mut c_void;}
     // A color-keyed foreground keeps text opaque. Only the separate black
     // window behind it receives the user's background alpha.
     thread_local! {static BACKGROUND:std::cell::Cell<*mut c_void>=const {std::cell::Cell::new(std::ptr::null_mut())};}
@@ -529,9 +596,12 @@ fn set_overlay_alpha(alpha:u8) {
             BACKGROUND.with(|slot| {
                 let mut back=slot.get();
                 if back.is_null() {
-                    let class:Vec<u16>="Static\0".encode_utf16().collect();
+                    let class:Vec<u16>="PulsePanelBlackBackdrop\0".encode_utf16().collect();
                     let back_title:Vec<u16>="RustyMonitorBackground\0".encode_utf16().collect();
-                    back=CreateWindowExW(0x0808_00A0,class.as_ptr(),back_title.as_ptr(),0x8000_0004,0,0,1,1,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut());
+                    let instance=GetModuleHandleW(std::ptr::null());
+                    let definition=WindowClass {style:0,proc:Some(DefWindowProcW),class_extra:0,window_extra:0,instance,icon:std::ptr::null_mut(),cursor:std::ptr::null_mut(),background:GetStockObject(4),menu:std::ptr::null(),name:class.as_ptr()};
+                    let _=RegisterClassW(&definition);
+                    back=CreateWindowExW(0x0808_00A0,class.as_ptr(),back_title.as_ptr(),0x8000_0000,0,0,1,1,std::ptr::null_mut(),std::ptr::null_mut(),instance,std::ptr::null_mut());
                     slot.set(back);
                 }
                 if !back.is_null() {
@@ -608,17 +678,43 @@ fn relaunch_as_administrator()->bool {
     let Ok(path)=std::env::current_exe() else {return false};
     let verb:Vec<u16>="runas\0".encode_utf16().collect();
     let file:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe { (ShellExecuteW(std::ptr::null_mut(),verb.as_ptr(),file.as_ptr(),std::ptr::null(),std::ptr::null(),1) as isize)>32 }
+    let args:Vec<u16>=if std::env::args().any(|a|a=="--tray"){"--tray\0".encode_utf16().collect()}else{vec![0]};
+    unsafe { (ShellExecuteW(std::ptr::null_mut(),verb.as_ptr(),file.as_ptr(),args.as_ptr(),std::ptr::null(),1) as isize)>32 }
 }
 fn main()->eframe::Result<()> {
-    #[cfg(windows)] if !is_administrator() && relaunch_as_administrator() { return Ok(()); }
-    let options=eframe::NativeOptions { viewport:egui::ViewportBuilder::default().with_title("PulsePanel").with_icon(icon::data()).with_inner_size([780.0,620.0]).with_transparent(true), renderer: eframe::Renderer::Glow, ..Default::default() };
+    // Startup is registered as a highest-privilege scheduled task, so it can
+    // start elevated without a UAC prompt. Do not force UAC on every normal
+    // window launch; users should be able to open PulsePanel freely. Profile
+    // changes will report a permission error when Windows requires elevation.
+    #[cfg(windows)] if !is_administrator() && std::env::args().any(|a|a=="--tray") && relaunch_as_administrator() { return Ok(()); }
+    #[cfg(windows)] {
+        use std::ffi::c_void;
+        #[link(name="kernel32")] unsafe extern "system" {fn CreateMutexW(attributes:*const c_void,owner:i32,name:*const u16)->*mut c_void;fn GetLastError()->u32;}
+        #[link(name="user32")] unsafe extern "system" {fn FindWindowW(class:*const u16,title:*const u16)->*mut c_void;fn ShowWindow(window:*mut c_void,command:i32)->i32;fn SetForegroundWindow(window:*mut c_void)->i32;}
+        let name:Vec<u16>="Local\\PulsePanel.SingleInstance\0".encode_utf16().collect();
+        unsafe {let mutex=CreateMutexW(std::ptr::null(),0,name.as_ptr());if !mutex.is_null() && GetLastError()==183 {
+            if !std::env::args().any(|a|a=="--tray") {let title:Vec<u16>="PulsePanel\0".encode_utf16().collect();let window=FindWindowW(std::ptr::null(),title.as_ptr());if !window.is_null(){ShowWindow(window,9);SetForegroundWindow(window);}}
+            return Ok(());
+        }}
+    }
+    // Keep the monitor on Windows' power-saving graphics adapter.
+    if let Ok(exe)=std::env::current_exe() {
+        let mut command=Command::new("reg.exe");
+        command.args(["add",r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences","/v"])
+            .arg(exe).args(["/t","REG_SZ","/d","GpuPreference=1;","/f"]);
+        #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
+        let _=command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    let options=eframe::NativeOptions { viewport:egui::ViewportBuilder::default().with_title("PulsePanel").with_icon(icon::data()).with_inner_size([1000.0,760.0]).with_min_inner_size([800.0,580.0]).with_transparent(true).with_taskbar(false), renderer: eframe::Renderer::Glow, ..Default::default() };
     eframe::run_native("PulsePanel",options,Box::new(|_| {
         let settings=App::load();
-        let (embedded,embedded_child)=App::start_embedded(settings.refresh_ms);
+        let mut performance=performance::Runtime::default();
+        performance.tick(&settings.performance);
+        let gpu_paused=performance.efficiency;
+        let (embedded,embedded_child)=App::start_embedded(settings.refresh_ms,gpu_paused);
         let fps_data=Arc::new(Mutex::new(HashMap::new()));
         let fps_child=if settings.fps {App::start_fps(fps_data.clone())} else {None};
-        let mut app=App {system:System::new_all(),components:Components::new_with_refreshed_list(),settings,last:Instant::now()-Duration::from_secs(10),gpu:Vec::new(),fans:Vec::new(),cpu_watts:None,cpu_temp:None,embedded,embedded_child,fps_data,fps_failed:fps_child.is_none(),fps_child,page:Page::Overview};
+        let mut app=App {performance,gpu_paused,profile_notice:String::new(),system:System::new_all(),components:Components::new_with_refreshed_list(),settings,last:Instant::now()-Duration::from_secs(10),gpu:Vec::new(),fans:Vec::new(),cpu_watts:None,cpu_temp:None,embedded,embedded_child,fps_data,fps_failed:fps_child.is_none(),fps_child,page:Page::Overview};
         app.refresh(); Ok(Box::new(app))
     }))
 }

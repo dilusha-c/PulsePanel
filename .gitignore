@@ -7,3 +7,10 @@
 .env
 *.pfx
 *.key
+nvidia-device-result.txt
+nvidia-switch-test.log
+hp-performance-result.txt
+fan-support-result.json
+/installer/payload/
+/installer/tools/
+/dist/

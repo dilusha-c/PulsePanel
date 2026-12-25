@@ -6,7 +6,7 @@ var computer = new Computer {
     IsCpuEnabled = true,
     IsMotherboardEnabled = true,
     IsControllerEnabled = true,
-    IsGpuEnabled = true
+    IsGpuEnabled = !args.Contains("--no-gpu")
 };
 var interval = args.Length > 0 && int.TryParse(args[0], out var ms) ? Math.Clamp(ms, 1000, 5000) : 2000;
 try { computer.Open(); }
