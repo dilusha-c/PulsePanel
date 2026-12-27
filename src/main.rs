@@ -32,6 +32,7 @@ enum Page { Overview, Overlay, Metrics, Sources, Performance, Battery }
 #[serde(default)]
 struct Settings {
     cpu_usage: bool, cpu_frequency: bool, cpu_temperature: bool,
+    clocks_fixed: bool,
     memory: bool, gpu_usage: bool, gpu_memory: bool, gpu_temperature: bool,
     gpu_frequency: bool, gpu_fan: bool, fans: bool, cpu_power: bool, gpu_power: bool,
     overlay: bool, widget: bool, show_taskbar: bool, fps: bool, fps_process: String, opacity: f32, refresh_ms: u64,
@@ -40,7 +41,7 @@ struct Settings {
     performance:performance::Config,
 }
 impl Default for Settings {
-    fn default() -> Self { Self { cpu_usage:true, cpu_frequency:true, cpu_temperature:true,
+    fn default() -> Self { Self { clocks_fixed:false, cpu_usage:true, cpu_frequency:true, cpu_temperature:true,
         memory:true, gpu_usage:true, gpu_memory:true, gpu_temperature:true,
         gpu_frequency:true, gpu_fan:true, fans:true, overlay:true, widget:false,
         opacity:0.82, refresh_ms:2000, cpu_power:true, gpu_power:true, fps:true, fps_process:String::new(),
@@ -98,7 +99,7 @@ impl App {
             if kind=="SmallData" && lower=="gpu memory used" && self.settings.gpu_memory { self.gpu.push(format!("GPU memory: {value:.0} MiB")); }
             if kind=="SmallData" && lower=="gpu memory total" && self.settings.gpu_memory { self.gpu.push(format!("GPU memory total: {value:.0} MiB")); }
             if kind=="Temperature" && lower=="gpu core" && self.settings.gpu_temperature { self.gpu.push(format!("GPU temperature: {value:.1} C")); }
-            if kind=="Clock" && lower=="gpu core" && self.settings.gpu_frequency { self.gpu.push(format!("GPU clock: {value:.0} MHz")); }
+            if kind=="Clock" && (lower=="gpu core" || lower=="graphics" || lower=="gpu graphics") && self.settings.gpu_frequency { self.gpu.push(format!("GPU clock: {value:.0} MHz")); }
             if kind=="Power" && (lower=="gpu package" || lower=="gpu board") && self.settings.gpu_power { self.gpu.push(format!("GPU power: {value:.1} W")); }
             if kind=="Fan" && self.settings.gpu_fan { self.gpu.push(format!("GPU fan: {value:.0} RPM")); }
         }
@@ -170,7 +171,8 @@ impl App {
         let mut rows=Vec::new();
         if self.settings.cpu_usage { rows.push(format!("CPU usage: {:.1}%",self.system.global_cpu_usage())); }
         if self.settings.cpu_frequency {
-            if let Some(cpu)=self.system.cpus().first() { rows.push(format!("CPU clock: {} MHz",cpu.frequency())); }
+            let clocks:Vec<_>=self.system.cpus().iter().map(|cpu|cpu.frequency()).filter(|v|*v>0).collect();
+            rows.push(if clocks.is_empty(){"CPU clock: N/A".into()}else{format!("CPU clock: {} MHz",clocks.iter().sum::<u64>()/clocks.len() as u64)});
         }
         if self.settings.cpu_temperature {
             let temps:Vec<_>=self.components.iter().filter(|c| c.label().to_ascii_lowercase().contains("cpu") || c.label().to_ascii_lowercase().contains("package"))
@@ -182,8 +184,9 @@ impl App {
         if self.settings.fps { if let Some((name,fps))=self.current_fps() { rows.push(format!("FPS ({name}): {fps:.0}")); } else { rows.push("FPS: N/A".into()); } }
         if self.settings.cpu_power { if let Some(power)=&self.cpu_watts { rows.push(power.clone()); } }
         if self.settings.gpu_usage || self.settings.gpu_memory || self.settings.gpu_temperature || self.settings.gpu_frequency || self.settings.gpu_fan || self.settings.gpu_power {
-            rows.extend(self.gpu.iter().cloned());
+            if !self.gpu_paused {rows.extend(self.gpu.iter().cloned());}
         }
+        if !self.gpu_paused && self.settings.gpu_frequency && !rows.iter().any(|r|r.starts_with("GPU clock: ")) {rows.push("GPU clock: N/A".into());}
         if self.settings.fans { rows.extend(self.fans.iter().cloned()); }
         rows
     }
@@ -248,6 +251,7 @@ impl App {
         if !cpu.is_empty() { sections.push(("CPU".into(),cpu.join("  "))); }
         let mut gpu=["GPU usage: ","GPU clock: ","GPU temperature: ","GPU power: "]
             .iter().filter_map(|key|value(key)).collect::<Vec<_>>();
+        if gpu.iter().any(|v|v=="OFF") {gpu=vec!["OFF".into()];}
         if let (Some(used),Some(total))=(value("GPU memory: "),value("GPU memory total: ")) {
             let number=|s:&str|s.split_whitespace().next().and_then(|n|n.parse::<f64>().ok());
             if let (Some(used),Some(total))=(number(&used),number(&total)) {
@@ -411,6 +415,7 @@ impl eframe::App for App {
                         if ui.button("Customize overlay").clicked(){self.page=Page::Overlay;}
                     }
                     Page::Overlay => {
+                        tray::shortcut_ui(ui);
                         ui.heading("Overlay"); ui.label("Choose a layout, then fine tune its appearance."); ui.add_space(12.0);
                         let mut changed=false;
                         ui.horizontal(|ui| { changed|=ui.checkbox(&mut self.settings.overlay,"Show overlay").changed(); changed|=ui.checkbox(&mut self.settings.widget,"Show desktop widget").changed(); });
@@ -530,7 +535,15 @@ impl eframe::App for App {
                             let drag=ui.interact(ui.max_rect(),ui.id().with("move_overlay"),egui::Sense::drag());
                             if drag.drag_started() { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag); }
                           egui::Frame::NONE.fill(background).inner_margin(6.0).show(ui,|ui| {
-                            ui.set_width(dimensions[0]-12.0);
+                            let width=if layout==Layout::Nvidia {
+                                let sections=Self::nvidia_sections(&rows);
+                                let font=egui::FontId::proportional(14.0*scale);
+                                let measure=|s:String|ui.painter().layout_no_wrap(s,font.clone(),egui::Color32::WHITE).size().x;
+                                let main=sections.iter().filter(|(label,_)|label!="Fans").map(|(label,value)|measure(format!("{label}:  {value}"))+ui.spacing().item_spacing.x*3.0).sum::<f32>();
+                                let fans=sections.iter().filter(|(label,_)|label=="Fans").map(|(label,value)|measure(format!("{label}:  {value}"))+16.0).fold(0.0f32,f32::max);
+                                main.max(fans)+12.0
+                            }else{dimensions[0]-12.0};
+                            ui.set_width(width);
                             Self::panel(ui,&rows,layout,accent,scale,opacity,egui::Color32::LIGHT_GRAY);
                           });
                         });
@@ -682,6 +695,13 @@ fn relaunch_as_administrator()->bool {
     unsafe { (ShellExecuteW(std::ptr::null_mut(),verb.as_ptr(),file.as_ptr(),args.as_ptr(),std::ptr::null(),1) as isize)>32 }
 }
 fn main()->eframe::Result<()> {
+    #[cfg(windows)] if !is_administrator() {
+        use std::os::windows::process::CommandExt;
+        // Reuse the installer-authorized elevated task on ordinary launches.
+        let launched=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; $n='PulsePanel-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Start-ScheduledTask -TaskName $n"]).creation_flags(0x08000000).status().map(|s|s.success()).unwrap_or(false);
+        if launched { return Ok(()); }
+        if relaunch_as_administrator() { return Ok(()); }
+    }
     // Startup is registered as a highest-privilege scheduled task, so it can
     // start elevated without a UAC prompt. Do not force UAC on every normal
     // window launch; users should be able to open PulsePanel freely. Profile
@@ -707,7 +727,8 @@ fn main()->eframe::Result<()> {
     }
     let options=eframe::NativeOptions { viewport:egui::ViewportBuilder::default().with_title("PulsePanel").with_icon(icon::data()).with_inner_size([1000.0,760.0]).with_min_inner_size([800.0,580.0]).with_transparent(true).with_taskbar(false), renderer: eframe::Renderer::Glow, ..Default::default() };
     eframe::run_native("PulsePanel",options,Box::new(|_| {
-        let settings=App::load();
+        let mut settings=App::load();
+        if !settings.clocks_fixed {settings.cpu_frequency=true;settings.gpu_frequency=true;settings.clocks_fixed=true;}
         let mut performance=performance::Runtime::default();
         performance.tick(&settings.performance);
         let gpu_paused=performance.efficiency;

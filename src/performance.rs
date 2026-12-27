@@ -337,6 +337,7 @@ fn snapshot() -> Result<Original, String> {
 }
 fn apply(p: &Profile) -> Result<(), String> {
     let original = snapshot()?;
+    efficiency_controls(p.mode == Mode::Efficiency)?;
     let value = match p.boost {
         Boost::Auto => None,
         Boost::Enabled => Some(1),
@@ -402,7 +403,14 @@ fn switch_nvidia(enable: bool) -> Result<String, String> {
         ))
     }
 }
+fn efficiency_controls(enable:bool)->Result<(),String>{
+    use std::os::windows::process::CommandExt;
+    let script=format!("& {{ {} }} -Enable:${}",include_str!("efficiency.ps1"),enable);
+    let output=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).creation_flags(0x08000000).output().map_err(|e|e.to_string())?;
+    if output.status.success(){Ok(())}else{Err(format!("System efficiency controls: {}",String::from_utf8_lossy(&output.stderr)))}
+}
 fn restore() -> Result<(), String> {
+    efficiency_controls(false)?;
     let o: Original = serde_json::from_slice(
         &std::fs::read(path()).map_err(|_| "No saved original settings to restore".to_string())?,
     )
@@ -513,6 +521,10 @@ impl Runtime {
         let result = self.result.clone();
         std::thread::spawn(move || {
             let r = if let Some(p) = profile {
+                // Apply responsive Windows/display controls before slower
+                // device enumeration and firmware PowerShell operations.
+                let windows = apply(&p).and_then(|_| display())
+                    .map(|d| format!("Verified {:?} profile; display {} Hz", p.mode, hz(&d)));
                 let gpu = if auto_nvidia {
                     switch_nvidia(p.mode != Mode::Efficiency)
                 } else {
@@ -523,9 +535,7 @@ impl Runtime {
                 } else {
                     Ok("HP firmware control off".into())
                 };
-                let power = apply(&p)
-                    .and_then(|_| display())
-                    .map(|d| format!("Verified {:?} profile; display {} Hz", p.mode, hz(&d)))
+                let power = windows
                     .and_then(|power| hp.map(|hp| format!("{power}; {hp}")));
                 match (power, gpu) {
                     (Ok(power), Ok(gpu)) => Ok(format!("{power}; {gpu}")),
